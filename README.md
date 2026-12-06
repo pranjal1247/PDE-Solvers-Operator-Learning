@@ -30,11 +30,13 @@ All three methods are implemented from scratch in PyTorch and evaluated with a s
 
 | # | Finding | Evidence |
 |---|---|---|
-| 1 | **FNO overtakes PINN after only ~3 instances** of the same PDE family (230 s one-off training vs. ~80 s per PINN solve), and then runs up to ~10,000× faster per instance. | Experiment 1 |
+| 1 | **The FNO's upfront training cost is recovered after a handful of instances.** In the lightweight benchmark script the break-even is about **8 instances** (about 41 s of FNO training vs. about 5 s per PINN solve); in the longer-running setup of the report it is **3 instances** (230 s vs. 80 s). Beyond break-even the FNO answers thousands of times faster per instance, at some cost in accuracy. | Experiment 1 |
 | 2 | **PINNs collapse on convection-dominated problems** (advection speed c ≥ 20, relative L2 error > 0.92). A supervised test with the *same* network reaches 2.08% error, so this is an **optimization bottleneck, not a capacity limit**. | Investigation A |
 | 3 | **FNOs are resolution-invariant**: trained on a 100-point grid and evaluated zero-shot on 400 points, they save 65.5% of the compute for a modest accuracy penalty. They also learn a *continuous* operator (beating a nearest-neighbour baseline at an unseen frequency), but **fail on high frequencies** (k ≥ 25) because of spectral truncation, and are **sensitive to initialization**. | Investigations C and Experiment 2 |
 | 4 | **Neural ODEs are accurate over their training horizon** but **errors compound exponentially** during long roll-outs; integrator choice (Euler vs. RK4 vs. Dopri5) decides whether they stay stable. | Investigation D |
 | 5 | **Deep-water waves break PINNs** (kh = 10: relative L2 error 0.874) because of exponentially scaled hyperbolic terms and gradient pathologies. | Investigation B |
+| 6 | **At high frequency (k = 25) both vanilla methods fail**, in different ways: the PINN collapses to a nearly flat, near-zero solution (relative L2 error 1.02, a signature of spectral bias), while the FNO produces large spurious oscillations (error 2.68) because the frequency lies outside its training range and retained spectrum. | Experiment 2 |
+| 7 | **Knowing the equation does not guarantee a good solution.** On the damped oscillator, an untuned PINN underfit (wrong amplitude and decay), while a data-only Neural ODE tracked the trajectory closely and kept the correct oscillatory structure beyond its training window, with growing phase drift. | Experiment 3 |
 
 A full decision framework synthesising these results is in [Section 7](#7-decision-framework).
 
@@ -157,7 +159,20 @@ $$
 N^\* = \left\lceil \frac{T^{\text{FNO}}_{\text{train}}}{c_{\text{PINN}} - c_{\text{FNO}}} \right\rceil
 $$
 
-**Reported result** (see the report): `c_PINN ≈ 80 s`, `T_FNO,train ≈ 230 s`, `c_FNO ≈ 0.005 s`, giving a break-even of **N\* = 3 instances**. For N ≤ 2 a PINN is cheaper because it skips dataset generation; from N ≥ 3 the FNO wins, up to ~10,000× faster per instance. The script re-measures these quantities on *your* hardware, prints N\*, and saves `figures/amortization_analysis.png`.
+**Measured result** (this repository's script, CPU):
+
+| Quantity | Value |
+|---|---|
+| PINN cost per new instance | ≈ 5.08 s (± 0.16 s), relative L2 error ≈ 0.018 |
+| FNO one-off training cost | ≈ 41 s |
+| FNO cost per new instance | ≈ 0.0013 s, relative L2 error ≈ 0.159 |
+| **Break-even point N\*** | **≈ 8 instances** |
+
+For fewer than about 8 instances the PINN is cheaper overall because it skips training; beyond that the FNO wins on total time, with a per-instance speed-up of roughly 4,000×. In the longer-running configuration used in the project report (PINN ≈ 80 s per solve, FNO ≈ 230 s training, 0.005 s inference) the break-even is **N\* = 3**; the exact crossover depends on training budgets and hardware, but the qualitative picture is the same.
+
+> **Note on accuracy.** The break-even compares *time only*. In this run the FNO is far faster per instance but also less accurate than the PINN (relative L2 error 0.159 vs. 0.018), so the amortization advantage should be read together with the accuracy trade-off.
+
+The script prints these quantities and saves `figures/amortization_analysis.png`:
 
 <p align="center">
   <img src="Aditya_Pranjal/repo/figures/amortization_analysis.png" alt="Measured amortization analysis" width="70%">
@@ -167,8 +182,14 @@ $$
 
 **Question.** How do the methods behave on an easy instance (`k = 4`, inside the FNO training range `[1, 10]`) versus a highly oscillatory one (`k = 25`, far **outside** it)?
 
-* The **FNO** is accurate in-distribution but **fails at k ≥ 25 (relative L2 error > 2.0)**: frequencies beyond the retained 16 Fourier modes are hard-truncated, and operator learning does not extrapolate outside its training distribution.
-* The **PINN** is mesh-free and has no spectral cut-off, but its optimisation difficulty grows with the frequency content of the solution (see Investigation A).
+| Frequency | PINN rel. L2 error | FNO rel. L2 error | Observation |
+|---|---|---|---|
+| k = 4 (inside FNO training range) | **0.03** | 0.10 | both track the exact solution; the FNO shows small high-frequency jitter |
+| k = 25 (far outside FNO training range) | 1.02 | 2.68 | **both fail** |
+
+* **PINN at k = 25:** the network converges to a nearly flat, near-zero function instead of the 12.5-cycle oscillation. This is the classic spectral-bias failure of coordinate-based MLPs, and the 3000-epoch budget is not enough to escape it.
+* **FNO at k = 25:** the prediction is dominated by large spurious oscillations whose amplitude exceeds the true solution. The input lies outside the training range `k ∈ [1, 10]`, and only the 16 lowest Fourier modes are retained, so the operator cannot represent or extrapolate this frequency. This matches the report's finding that the FNO breaks down for k ≥ 25.
+* **Takeaway:** neither vanilla method is a safe default for highly oscillatory solutions. Possible remedies include Fourier-feature embeddings or curriculum training for the PINN, and wider frequency coverage or more retained modes for the FNO.
 
 Output: `figures/frequency_stress_test.png` (exact vs. PINN vs. FNO for each `k`, with relative L2 error in the legend).
 
@@ -182,6 +203,11 @@ Output: `figures/frequency_stress_test.png` (exact vs. PINN vs. FNO for each `k`
 
 * **PINN (equation only):** trained on the ODE residual plus initial conditions over the full window `t ∈ [0, 10]`, with no trajectory data.
 * **Neural ODE (data only):** trained on the first half of the trajectory (`t ≲ 5`), then rolled out with RK4 to `t = 10`. The dashed line marks the end of its training window.
+
+**What the run shows**
+* **Neural ODE:** nearly indistinguishable from the exact solution inside its training window. After the window it keeps the correct oscillatory structure and amplitude, but a small **phase drift** appears and grows with time, as expected from autoregressive error accumulation.
+* **PINN:** even though it knows the equation, this untuned run converges to a **too-heavily-damped** solution. The amplitude is roughly half of the true value from the first oscillation on, the initial value is slightly off (≈ 0.93 instead of 1), and the later oscillations are essentially lost.
+* **Interpretation:** knowing the physics only helps if the optimiser can exploit it. With a soft-constrained residual loss, equal weights and 2500 epochs, the PINN settles in a poor, over-damped minimum, consistent with the optimisation-bottleneck findings in Investigation A. The Neural ODE has no such physics loss to balance, but it cannot be trusted far beyond its training window.
 
 <p align="center">
   <img src="Aditya_Pranjal/repo/figures/physics_knowledge_test.png" alt="Equation-only vs data-only" width="75%">
@@ -263,7 +289,7 @@ Errors compound as `ε(t) ~ e^{Lt} ε₀` (L = Lipschitz constant of the learned
 | N ≥ 3 instances | FNO | millisecond inference | ~230 s dataset-generation overhead |
 | Multi-resolution grids | FNO | native resolution invariance | sensitive to weight initialisation |
 | Complex geometry | PINN | continuous, mesh-free coordinates | boundary gradient instability |
-| High frequency (k ≥ 25) | PINN / classical numerics | preserves sharp wave-fronts | FNO spectral truncation collapses |
+| High frequency (k ≥ 25) | classical numerics (or PINN with Fourier features / curriculum training) | preserves sharp wave-fronts | vanilla PINN collapses (spectral bias) and FNO truncates the spectrum, so both failed in our tests |
 
 ---
 
@@ -336,6 +362,7 @@ This is a research prototype, and results should be read with the following in m
 * **Training-data cost is not fully counted.** The FNO is trained on pairs generated from the closed-form solution, which is essentially free. With a numerical solver generating the data, the break-even point N\* would be larger.
 * **Small statistical samples.** Timing in the amortization script uses `n_runs = 2`; most results come from single seeds, and the FNO shows large seed-to-seed variance (0.027 to 0.506).
 * **Lightly tuned baselines.** PINN loss weights are fixed at 1:1:1 in the heat-equation solver, collocation points are not resampled, and FNO Fourier weights are initialised unscaled.
+* **Untuned baselines in the oscillator and frequency experiments.** The PINN used equal loss weights, fixed collocation points and a fixed epoch budget, so its failures at k = 25 and on the oscillator show the behaviour of a *vanilla* PINN, not the best achievable with modern PINN training tricks.
 * **CPU only.** The harness logs GPU information and synchronises CUDA, but models and data are not moved to a device.
 * **Narrow evaluation.** Errors are measured at a single time (`t = 0.01`) on a fixed 100-point grid for the heat problem.
 * **Extrapolation failures are expected by construction.** The FNO is trained on `k ∈ [1, 10]`, so `k = 25` demonstrates a known limitation of operator learning rather than an implementation fault.
@@ -349,7 +376,7 @@ This is a research prototype, and results should be read with the following in m
 2. **PINN failure is often an optimisation problem.** A network that can represent the solution may still fail to find it under a soft-constrained physics loss, and reweighting alone does not fix this.
 3. **Learned operators interpolate, they do not extrapolate.** An FNO is only as general as its training distribution and retained spectrum.
 4. **Capacity must be matched to the physics.** Too many Fourier modes made the FNO memorise; truncating to 16 let it learn a continuous operator.
-5. **Prior knowledge is a form of data.** Embedding the equation (PINN) versus learning dynamics from a trajectory (Neural ODE) leads to very different behaviour past the observed window.
+5. **Prior knowledge is a form of data.** Embedding the equation (PINN) versus learning dynamics from a trajectory (Neural ODE) leads to very different behaviour past the observed window. In our oscillator run the untuned PINN underfit while the data-only Neural ODE did better, so knowing the equation helps only if the optimiser can exploit it.
 6. **Numerical details matter for learned dynamics.** The same Neural ODE explodes under explicit Euler and stays stable under RK4.
 7. **Fair benchmarking is non-trivial.** Synchronised timers, separated costs, repeated runs, exact references and candid reporting of negative results all matter.
 
